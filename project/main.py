@@ -16,7 +16,13 @@ STATIONS = [
     ("Ronneby Resecentrum", "740000069"),
     ("Bergasa station", "740001537"),
     ("Lyckeby centrum", "740000663")
+    #("Amiralen", "740031800")
+    #("Ronneby Flygplats", "740026045")
+    #("Karlskrona Angöringen","740031886")
+    #("Karlskrona Handelshamnen","740020699")
+    #("Karlskrona Mariedal Motellet","740024915")
 ]
+
 
 MODES = ["All", "Bus", "Train", "Ferry"]
 API = "https://realtime-api.trafiklab.se/v1/departures/"
@@ -84,6 +90,7 @@ class Application:
         self.home = self.tiles.add_tile(0, 0, lv.DIR.RIGHT)
         self.departures = self.tiles.add_tile(1, 0, lv.DIR.LEFT | lv.DIR.RIGHT)
         self.settings = self.tiles.add_tile(2, 0, lv.DIR.LEFT)
+
 
         for tile in (self.home, self.departures, self.settings):
             self.background(tile, WHITE)
