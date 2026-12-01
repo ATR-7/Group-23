@@ -10,6 +10,82 @@ you do not compile MicroPython, LVGL, or a GUI library.
 
 ---
 
+# Public Transport Information
+
+A touchscreen application that shows live public transport departures in the Karlskrona area. It runs on the LilyGO T4-S3 and gets its data from the Trafiklab Realtime API.
+
+## Getting started
+
+### Prerequisites
+
+- A LilyGO ESP32-T4-S3 board and a USB cable
+- Visual Studio Code with the PlatformIO IDE extension (see [How to get started](#how-to-get-started) below)
+- A Wi-Fi network with internet access. The board cannot connect to eduroam, so use another network or a phone hotspot.
+- A Trafiklab account and an API key for the Trafiklab Realtime API
+
+### Installation
+
+1. Download the repository and open it in Visual Studio Code.
+2. Install PlatformIO as described under [How to get started](#how-to-get-started). On Linux, also install the udev rules described there.
+3. Add your credentials to `project/secrets.py`:
+
+   ```python
+   WIFI_SSID         = "SSID"
+   WIFI_PASSWORD     = "PWD"
+   TRAFIKLAB_API_KEY = "your_trafiklab_api_key"
+   ```
+
+   Never commit real credentials. `project/secrets.py` is excluded by the supplied `.gitignore`.
+4. To add a stop, find its ID with the Trafiklab Stop Lookup API and add it to the `STATIONS` list in `project/main.py`:
+
+   ```python
+   STATIONS = [
+       ("Campus Grasvik", "740032188"),
+       ("Karlskrona Centralstation", "740000230"),
+   ]
+   ```
+
+VS Code may underline `import lvgl as lv` in yellow with "lvgl could not be resolved". This is expected. The module exists in the firmware on the board, not on the computer, and it does not affect the program.
+
+## Building and running
+
+### Uploading to the board
+
+1. Connect the board to the computer with a USB cable.
+2. Open the PlatformIO tab and run **Project Tasks > t4s3-micropython > Custom > Deploy complete project**. This flashes the firmware and the Python files from `project/`.
+3. For everyday work, run **Flash Python application**. It writes only the files in `project/`.
+4. Tap **RESET** once when the upload has finished, so the application starts.
+
+### Startup procedure
+
+1. The display and touchscreen are initialized.
+2. Saved settings are loaded from `settings.json`. If the file does not exist, default settings are used.
+3. The start screen shows the project name, version, group number and member names.
+4. The board connects to Wi-Fi. The status shows `WiFi: ON` or `WiFi: OFF`.
+5. Departures for the selected stop are fetched and then refreshed every 60 seconds.
+
+If Wi-Fi drops, the app keeps showing the previous data and tries to reconnect every 20 seconds.
+
+### Using the program
+
+- **Navigate:** Swipe left or right to move between the start screen, the departure screen and the settings screen.
+- **Departure screen:** It shows up to five upcoming departures for the selected stop. Each row has the transport mode, line, destination, departure time and status (on time, delayed or canceled). Press **Update** to refresh manually.
+- **Settings screen:** Choose the stop and transport type (All, Bus, Train, Ferry) from dropdown menus. Press **Save** to store the settings. Press **Reset** to restore the default settings.
+
+## Features
+
+- [x] US1.1: Start screen showing project name, program version, group number and members' names
+- [x] US1.2A: Departure screen showing departure time, line, destination and status for the selected stops
+- [x] US2.1: Swipe on the touchscreen to navigate to the next screen
+- [x] US3.1: Access to a settings screen
+- [x] US3.2A: Selecting a stop in settings updates the departure screen to show only that stop
+- [x] US3.3: Transport type selection (bus, train, ferry, all) using a dropdown menu
+- [x] US3.4: Settings are saved and restored automatically after a restart
+- [x] US3.5: Option to reset settings to the default values
+
+
+---
+
 # How to get started
 
 The student workflow works on Windows, Linux, and macOS. The first PlatformIO
@@ -32,7 +108,7 @@ owned by a system group, so PlatformIO cannot open it until you grant access.
 Install the PlatformIO udev rules once:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/system/99-platformio-udev.rules \
+curl -fsSL [https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/system/99-platformio-udev.rules](https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/system/99-platformio-udev.rules) \
   | sudo tee /etc/udev/rules.d/99-platformio-udev.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger
@@ -141,3 +217,4 @@ baud and also stored as `/debug.log` on the device.
 ## LilyGo tutorial
 
 Visit LilyGO [link](https://github.com/Xinyuan-LilyGO/LilyGo-AMOLED-Series)
+
