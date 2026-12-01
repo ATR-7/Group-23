@@ -24,7 +24,7 @@ STATIONS = [
 ]
 
 
-MODES = ["All", "Bus", "Train", "Ferry"]
+MODES = ["All", "Bus", "Train", "Boat"]
 API = "https://realtime-api.trafiklab.se/v1/departures/"
 SETTINGS_FILE = "settings.json"
 
@@ -336,7 +336,7 @@ class Application:
             for item in data.get("departures") or []:
                 route = item.get("route") or {}
                 mode = str(route.get("transport_mode") or item.get("transport_mode") or "").upper()
-                if mode not in ("BUS", "TRAIN", "FERRY"):
+                if mode not in ("BUS", "TRAIN", "Boat"):
                     continue
                 if wanted_mode != "ALL" and mode != wanted_mode:
                     continue
