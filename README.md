@@ -143,7 +143,7 @@ Log out and back in for the group change to take effect.
 
 ## How to run the program
 
-1. Open the locally cloned repository with Visual Studio Code
+1. Open the locally downloaded repository with Visual Studio Code
     * If the "Do you trust the authors of the files in this folder?" dialog appears, click on "Yes, I trust the authors"
 2. Open up the file `project/main.py`
 3. Connect your ESP32 to your computer via a USB cable.
