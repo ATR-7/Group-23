@@ -1,400 +1,833 @@
-
-import sys
 import time
-import json
+import gc
 import network
-import requests
+import ntptime
+import urequests
 import lvgl as lv
-
 from board_lvgl import start_board
-from debug_log import log
-from secrets import WIFI_SSID, WIFI_PASSWORD, TRAFIKLAB_API_KEY
+from secrets import WIFI_SSID, WIFI_PASSWORD, RESROBOT_API_KEY, TRAFIKLAB_API_KEY
 
+# Stations that can be selected in the app
 STATIONS = [
     ("Campus Grasvik", "740032188"),
     ("Karlskrona Centralstation", "740000230"),
     ("Ronneby Resecentrum", "740000069"),
     ("Bergasa station", "740001537"),
-    ("Lyckeby centrum", "740000663")
-    #("Amiralen", "740031800")
-    #("Ronneby Flygplats", "740026045")
-    #("Karlskrona Angöringen","740031886")
-    #("Karlskrona Handelshamnen","740020699")
-    #("Karlskrona Mariedal Motellet","740024915")
+    ("Lyckeby centrum", "740000663"),
+    ("Amiralen", "740031800"),
+    ("Ronneby Flygplats", "740026045"),
+    ("Karlskrona Angoringen", "740031886"),
+    ("Karlskrona Handelshamnen", "740020699"),
+    ("Karlskrona Mariedal Motellet", "740024915")
 ]
 
+# Destinations include "All destinations" plus every station
+DESTINATIONS = [("All destinations", None)] + STATIONS
+TRANSPORTS = ["All", "Bus", "Train", "Boat"]
 
-MODES = ["All", "Bus", "Train", "Boat"]
-API = "https://realtime-api.trafiklab.se/v1/departures/"
-SETTINGS_FILE = "settings.json"
+# ResRobot transport filters
+PRODUCTS = {"All": 1023, "Bus": 136, "Train": 22, "Boat": 256}
 
+# Converts ResRobot product codes into readable transport names
+MODES = {
+    1: "Flight", 2: "Train", 4: "Train",
+    8: "Bus", 16: "Train", 32: "Metro",
+    64: "Tram", 128: "Bus", 256: "Boat", 512: "Taxi"
+}
+
+# API addresses and refresh interval
+RESROBOT_URL = "https://api.resrobot.se/v2.1/trip"
+REALTIME_URL = "https://realtime-api.trafiklab.se/v1/departures/"
+UPDATE_INTERVAL = 60000
+
+# Colours used in the interface
 WHITE = 0xFFFFFF
 NAVY = 0x172B4D
 BLUE = 0x1764C0
 PALE = 0xEAF2FF
 GRAY = 0x64748B
-GREEN = 0x15803D
-RED = 0xB91C1C
+GREEN = 0x16803C
+ORANGE = 0xD97706
+RED = 0xC62828
 
 
+# Sets the background colour of an LVGL object
+def background(obj, color):
+    obj.set_style_bg_color(lv.color_hex(color), 0)
+    obj.set_style_bg_opa(lv.OPA.COVER, 0)
+
+
+# Creates a text label at a given position
+def label(parent, text, x, y, size=16, color=NAVY):
+    item = lv.label(parent)
+    item.set_text(text)
+    fonts = {
+        16: lv.font_montserrat_16,
+        20: lv.font_montserrat_20,
+        28: lv.font_montserrat_28
+    }
+    item.set_style_text_font(fonts[size], 0)
+    item.set_style_text_color(lv.color_hex(color), 0)
+    item.align(lv.ALIGN.TOP_LEFT, x, y)
+    return item
+
+
+# Creates a clickable button with centred text
+def button(parent, text, x, y, width, callback=None,
+           color=BLUE, height=44):
+    btn = lv.button(parent)
+    btn.set_size(width, height)
+    btn.align(lv.ALIGN.TOP_LEFT, x, y)
+    background(btn, color)
+    title = label(btn, text, 0, 0, 16, WHITE)
+    title.center()
+
+    if callback:
+        btn.add_event_cb(callback, lv.EVENT.CLICKED, None)
+
+    return btn, title
+
+
+# Creates a simple rectangular UI container
+def panel(parent, x, y, width, height, color):
+    obj = lv.obj(parent)
+    obj.set_size(width, height)
+    obj.align(lv.ALIGN.TOP_LEFT, x, y)
+    obj.set_style_border_width(0, 0)
+    obj.set_style_pad_all(0, 0)
+    obj.remove_flag(lv.obj.FLAG.SCROLLABLE)
+    background(obj, color)
+    return obj
+
+
+# Calculates Swedish local time, including daylight saving time
+def swedish_time():
+    timestamp = time.time()
+    year = time.gmtime(timestamp)[0]
+
+    march = time.mktime((year, 3, 31, 1, 0, 0, 0, 0))
+    october = time.mktime((year, 10, 31, 1, 0, 0, 0, 0))
+
+    march -= ((time.gmtime(march)[6] + 1) % 7) * 86400
+    october -= ((time.gmtime(october)[6] + 1) % 7) * 86400
+
+    offset = 7200 if march <= timestamp < october else 3600
+    return time.gmtime(timestamp + offset)
+
+
+# Sends a GET request and returns JSON data
+def get_json(url):
+    response = urequests.get(url, timeout=15)
+
+    try:
+        if response.status_code != 200:
+            raise ValueError("HTTP " + str(response.status_code))
+        return response.json()
+    finally:
+        response.close()
+
+
+# Converts API boolean-like values into Python True or False
+def is_true(value):
+    return value is True or str(value).lower() == "true"
+
+
+# Makes text comparisons consistent
+def normalize(value):
+    return str(value or "").strip().lower()
+
+
+# Decides the departure time and status shown for one departure
+def realtime_status(scheduled, departure):
+    scheduled = scheduled or "-"
+
+    if departure is None:
+        return scheduled, "Timetable", GRAY
+
+    if is_true(departure.get("canceled")):
+        return scheduled, "Cancelled", RED
+
+    if not is_true(departure.get("is_realtime")):
+        return scheduled, "Timetable", GRAY
+
+    realtime = str(departure.get("realtime") or "")[11:16]
+    realtime = realtime or scheduled
+    delay = departure.get("delay")
+
+    if delay is None:
+        return realtime, "Realtime", GRAY
+
+    delay = int(delay)
+
+    if delay > 0:
+        return realtime, "+%d min" % ((delay + 59) // 60), ORANGE
+
+    if delay < 0:
+        return realtime, "-%d min" % ((abs(delay) + 59) // 60), GREEN
+
+    return realtime, "On time", GREEN
+
+
+# Main application class
 class Application:
     def __init__(self):
         self.display, self.touch, self.handler = start_board()
+        self.from_index = 0
+        self.to_index = 0
+        self.transport_index = 0
+        self.hour = 12
+        self.minute = 0
+        self.use_now = True
+        self.clock_synced = False
+        self.saved_route = None
+        self.saved_date = None
+        self.menu = None
+        self.wifi_labels = []
+        self.last_wifi = None
+        self.last_update = time.ticks_ms()
+        self.update_requested = False
         self.wlan = network.WLAN(network.STA_IF)
-        self.saved = {"from": 0, "to": 1, "mode": 0, "now": True, "hour": 15, "minute": 30}
-        self.load_settings()
-        self.loading = False
-        self.connected = False
-        self.last_attempt = time.ticks_ms()
+
         self.create_ui()
-        lv.timer_create(self.start, 500, None)
-        lv.timer_create(self.check_wifi, 3000, None)
-        lv.timer_create(self.refresh, 60000, None)
-        log("Application ready")
+        self.connect_wifi()
 
-    def background(self, obj, color):
-        obj.set_style_bg_color(lv.color_hex(color), 0)
-        obj.set_style_bg_opa(lv.OPA.COVER, 0)
+    # Starts WiFi connection if it is not already connected
+    def connect_wifi(self):
+        self.wlan.active(True)
 
-    def label(self, parent, value, x, y, size=16, color=NAVY):
-        item = lv.label(parent)
-        item.set_text(str(value))
-        fonts = {16: lv.font_montserrat_16, 20: lv.font_montserrat_20, 28: lv.font_montserrat_28}
-        item.set_style_text_font(fonts[size], 0)
-        item.set_style_text_color(lv.color_hex(color), 0)
-        item.align(lv.ALIGN.TOP_LEFT, x, y)
-        return item
+        if not self.wlan.isconnected():
+            try:
+                self.wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+            except OSError:
+                self.status.set_text("WiFi connection failed")
 
-    def button(self, parent, name, x, y, width, callback, color=BLUE):
-        btn = lv.button(parent)
-        btn.set_size(width, 44)
-        btn.align(lv.ALIGN.TOP_LEFT, x, y)
-        self.background(btn, color)
-        btn.add_event_cb(callback, lv.EVENT.CLICKED, None)
-        title = self.label(btn, name, 0, 0, 16, WHITE)
-        title.center()
-        return btn
+    # Synchronises the device clock using NTP
+    def sync_clock(self):
+        try:
+            ntptime.settime()
+            self.clock_synced = True
+        except Exception:
+            self.clock_synced = False
 
-    def dropdown(self, parent, options, x, y, width):
-        dd = lv.dropdown(parent)
-        dd.set_options("\n".join(options))
-        dd.set_size(width, 42)
-        dd.align(lv.ALIGN.TOP_LEFT, x, y)
-        return dd
+        return self.clock_synced
 
+    # Updates WiFi indicators when the connection changes
+    def update_wifi_status(self):
+        connected = self.wlan.isconnected()
+
+        if connected == self.last_wifi:
+            return
+
+        self.last_wifi = connected
+
+        for item in self.wifi_labels:
+            item.set_text("WiFi: ON" if connected else "WiFi: OFF")
+            item.set_style_text_color(
+                lv.color_hex(GREEN if connected else GRAY), 0
+            )
+
+        if connected and self.saved_route:
+            self.update_requested = True
+
+    # Adds a WiFi status label to a screen
+    def wifi_label(self, parent):
+        self.wifi_labels.append(
+            label(parent, "WiFi: OFF", 475, 22, 16, GRAY)
+        )
+
+    # Creates the three main screens
     def create_ui(self):
-        self.tiles = lv.tileview(lv.screen_active())
+        screen = lv.screen_active()
+        background(screen, WHITE)
+
+        self.tiles = lv.tileview(screen)
         self.tiles.set_size(600, 450)
         self.tiles.set_scrollbar_mode(lv.SCROLLBAR_MODE.OFF)
 
         self.home = self.tiles.add_tile(0, 0, lv.DIR.RIGHT)
-        self.departures = self.tiles.add_tile(1, 0, lv.DIR.LEFT | lv.DIR.RIGHT)
+        self.departures = self.tiles.add_tile(
+            1, 0, lv.DIR.LEFT | lv.DIR.RIGHT
+        )
         self.settings = self.tiles.add_tile(2, 0, lv.DIR.LEFT)
 
-
         for tile in (self.home, self.departures, self.settings):
-            self.background(tile, WHITE)
+            background(tile, WHITE)
             tile.set_style_pad_all(0, 0)
 
         self.create_home()
         self.create_departures()
         self.create_settings()
 
+    # Creates the home screen
     def create_home(self):
-        title = self.label(self.home, "Public Transport\nInformation", 0, 0, 28)
+        title = label(
+            self.home, "Public Transport\nInformation", 0, 0, 28
+        )
         title.set_style_text_align(lv.TEXT_ALIGN.CENTER, 0)
-        title.align(lv.ALIGN.CENTER, 0, -70)
+        title.align(lv.ALIGN.CENTER, 0, -85)
 
-        group = self.label(self.home, "Group 23\nHesam, Joudi, Elsa, Julia, Adam, Sara\nVersion 1.3", 0, 0, 16, GRAY)
+        group = label(
+            self.home,
+            "Group 23\n\nHesam, Joudi, Elsa, Julia, Adam, Sara\n\nVersion 3.2",
+            0, 0, 16, GRAY
+        )
         group.set_style_text_align(lv.TEXT_ALIGN.CENTER, 0)
-        group.align(lv.ALIGN.CENTER, 0, 40)
+        group.align(lv.ALIGN.CENTER, 0, 35)
 
+        label(self.home, "Swipe left to continue", 190, 410, 16, GRAY)
+
+    # Creates the departures screen and departure table
     def create_departures(self):
-        self.route_title = self.label(self.departures, "Departures", 20, 15, 20)
-        self.route_title.set_width(450)
-        self.wifi_departures = self.label(self.departures, "WiFi: OFF", 478, 18, 16, RED)
-        self.route_info = self.label(self.departures, "Waiting for data", 22, 53, 16, GRAY)
+        self.route_title = label(
+            self.departures, "Departures", 20, 15, 20
+        )
+        self.route_title.set_width(445)
+        self.wifi_label(self.departures)
 
-        header = lv.obj(self.departures)
-        header.set_size(560, 38)
-        header.align(lv.ALIGN.TOP_LEFT, 20, 91)
-        header.set_style_border_width(0, 0)
-        header.set_style_pad_all(0, 0)
-        self.background(header, NAVY)
+        self.route_info = label(
+            self.departures, "Waiting for selected route",
+            20, 55, 16, GRAY
+        )
+        self.route_info.set_width(555)
 
-        for name, x in (("MODE", 9), ("LINE", 92), ("DESTINATION", 155), ("TIME", 388), ("STATUS", 461)):
-            self.label(header, name, x, 9, 16, WHITE)
+        header = panel(self.departures, 20, 91, 560, 38, NAVY)
+
+        for name, x in (
+            ("MODE", 9),
+            ("LINE", 92),
+            ("DESTINATION", 155),
+            ("TIME", 388),
+            ("STATUS", 461)
+        ):
+            label(header, name, x, 9, 16, WHITE)
 
         self.rows = []
 
-        for index in range(5):
-            row = lv.obj(self.departures)
-            row.set_size(560, 44)
-            row.align(lv.ALIGN.TOP_LEFT, 20, 134 + index * 46)
-            row.set_style_border_width(0, 0)
-            row.set_style_pad_all(0, 0)
-            row.remove_flag(lv.obj.FLAG.SCROLLABLE)
-            self.background(row, PALE if index % 2 == 0 else WHITE)
+        # Creates five rows for departure results
+        for i in range(5):
+            row = panel(
+                self.departures, 20, 134 + i * 46,
+                560, 44, PALE if i % 2 == 0 else WHITE
+            )
 
             fields = []
-            for x, width in ((8, 80), (92, 62), (155, 230), (388, 70), (461, 94)):
-                field = self.label(row, "-", x, 11)
+
+            for x, width in (
+                (8, 80), (92, 62), (155, 230),
+                (388, 70), (461, 94)
+            ):
+                field = label(row, "-", x, 11)
                 field.set_width(width)
                 fields.append(field)
 
             self.rows.append(fields)
 
-        self.status = self.label(self.departures, "Waiting for data", 22, 376, 16, GRAY)
-        self.label(self.departures, "Data: Trafiklab.se", 22, 418, 16, GRAY)
-        self.button(self.departures, "Update", 438, 397, 140, self.refresh)
+        self.status = label(
+            self.departures, "Waiting for data", 22, 376, 16, GRAY
+        )
+        self.status.set_width(550)
 
+        label(self.departures, "Data from Trafiklab.se",
+              22, 418, 16, GRAY)
+
+        button(self.departures, "Update", 438, 397, 140,
+               self.request_update)
+
+    # Creates the settings screen
     def create_settings(self):
-        self.label(self.settings, "Settings", 22, 12, 28)
-        self.wifi_settings = self.label(self.settings, "WiFi: OFF", 477, 20, 16, RED)
+        label(self.settings, "Settings", 22, 12, 28)
+        self.wifi_label(self.settings)
 
-        self.label(self.settings, "From", 25, 59)
-        self.from_dd = self.dropdown(self.settings, [s[0] for s in STATIONS], 25, 81, 550)
+        label(self.settings, "From", 25, 59)
+        _, self.from_label = button(
+            self.settings, STATIONS[0][0], 25, 81, 550,
+            lambda event: self.open_menu("from")
+        )
 
-        self.label(self.settings, "To", 25, 130)
-        self.to_dd = self.dropdown(self.settings, [s[0] for s in STATIONS], 25, 152, 550)
+        label(self.settings, "To (optional)", 25, 130)
+        _, self.to_label = button(
+            self.settings, DESTINATIONS[0][0], 25, 152, 550,
+            lambda event: self.open_menu("to")
+        )
 
-        self.label(self.settings, "Transport", 25, 201)
-        self.mode_dd = self.dropdown(self.settings, MODES, 25, 223, 260)
+        label(self.settings, "Transport", 25, 201)
+        _, self.transport_label = button(
+            self.settings, "All", 25, 223, 260,
+            lambda event: self.open_menu("transport")
+        )
 
-        self.label(self.settings, "Departure time", 315, 201)
-        self.time_dd = self.dropdown(self.settings, ["Now", "Specific time"], 315, 223, 260)
-        self.time_dd.add_event_cb(self.time_changed, lv.EVENT.VALUE_CHANGED, None)
+        label(self.settings, "Departure time", 315, 201)
+        _, self.time_label = button(
+            self.settings, "Now", 315, 223, 260,
+            self.open_time_menu
+        )
 
-        self.hour_dd = self.dropdown(self.settings, ["%02d" % h for h in range(24)], 25, 281, 260)
-        self.minute_dd = self.dropdown(self.settings, ["%02d" % m for m in range(60)], 315, 281, 260)
+        button(self.settings, "Save", 25, 337, 260, self.save)
+        button(self.settings, "Reset", 315, 337, 260,
+               self.reset, GRAY)
 
-        self.button(self.settings, "Save", 25, 337, 260, self.save)
-        self.button(self.settings, "Reset", 315, 337, 260, self.reset, GRAY)
+        self.settings_status = label(
+            self.settings, "", 25, 388, 16, GRAY
+        )
 
-        self.settings_status = self.label(self.settings, "", 25, 388, 16, GRAY)
-        self.data_status = self.label(self.settings, "Data: Waiting", 25, 416, 16, GRAY)
-        self.show_saved()
+    # Creates or clears the popup menu
+    def prepare_menu(self, title):
+        if self.menu is None:
+            self.menu = panel(
+                lv.screen_active(), 0, 0, 600, 450, WHITE
+            )
+            self.menu.center()
+        else:
+            self.menu.clean()
 
-    def time_changed(self, event):
-        disabled = self.time_dd.get_selected() == 0
-        for dd in (self.hour_dd, self.minute_dd):
-            if disabled:
-                dd.add_state(lv.STATE.DISABLED)
-            else:
-                dd.remove_state(lv.STATE.DISABLED)
+        label(self.menu, title, 15, 12, 20)
+        button(self.menu, "Close", 465, 5, 120,
+               self.close_menu, GRAY, 36)
 
-    def show_saved(self):
-        self.from_dd.set_selected(self.saved["from"])
-        self.to_dd.set_selected(self.saved["to"])
-        self.mode_dd.set_selected(self.saved["mode"])
-        self.time_dd.set_selected(0 if self.saved["now"] else 1)
-        self.hour_dd.set_selected(self.saved["hour"])
-        self.minute_dd.set_selected(self.saved["minute"])
-        self.time_changed(None)
+        self.menu.remove_flag(lv.obj.FLAG.HIDDEN)
 
-    def load_settings(self):
-        try:
-            with open(SETTINGS_FILE) as f:
-                data = json.load(f)
+    # Opens the correct selection menu
+    def open_menu(self, target):
+        self.selecting = target
 
-            for key in self.saved:
-                if key in data:
-                    self.saved[key] = data[key]
+        titles = {
+            "from": "Select departure",
+            "to": "Select destination",
+            "transport": "Select transport"
+        }
 
-            if self.saved["from"] not in range(len(STATIONS)):
-                self.saved["from"] = 0
-            if self.saved["to"] not in range(len(STATIONS)):
-                self.saved["to"] = 1
-            if self.saved["mode"] not in range(len(MODES)):
-                self.saved["mode"] = 0
-            if self.saved["hour"] not in range(24):
-                self.saved["hour"] = 15
-            if self.saved["minute"] not in range(60):
-                self.saved["minute"] = 30
-        except (OSError, ValueError, TypeError):
-            pass
+        self.prepare_menu(titles[target])
 
-    def save(self, event):
-        start = self.from_dd.get_selected()
-        end = self.to_dd.get_selected()
+        if target == "transport":
+            options = TRANSPORTS
+            spacing, height = 75, 55
+        elif target == "to":
+            options = [station[0] for station in DESTINATIONS]
+            spacing, height = 35, 32
+        else:
+            options = [station[0] for station in STATIONS]
+            spacing, height = 38, 35
 
-        if start == end:
+        for i, option in enumerate(options):
+            button(
+                self.menu, option, 20, 52 + i * spacing, 560,
+                lambda event, index=i: self.select_option(index),
+                BLUE, height
+            )
+
+    # Hides the popup menu
+    def close_menu(self, event=None):
+        self.menu.add_flag(lv.obj.FLAG.HIDDEN)
+
+    # Saves the selected menu option
+    def select_option(self, index):
+        if self.selecting == "from":
+            self.from_index = index
+        elif self.selecting == "to":
+            self.to_index = index
+        else:
+            self.transport_index = index
+
+        self.update_labels()
+        self.close_menu()
+
+    # Opens the departure-time picker
+    def open_time_menu(self, event=None):
+        self.prepare_menu("Select departure time")
+
+        self.edit_hour = self.hour
+        self.edit_minute = self.minute
+
+        if self.use_now and self.clock_synced:
+            current = swedish_time()
+            self.edit_hour, self.edit_minute = current[3], current[4]
+
+        label(self.menu, "Hours", 135, 85, 20)
+        label(self.menu, "Minutes", 385, 85, 20)
+
+        button(self.menu, "+", 75, 125, 190,
+               lambda event: self.change_time(1, 0))
+
+        button(self.menu, "+", 335, 125, 190,
+               lambda event: self.change_time(0, 1))
+
+        self.hour_label = label(self.menu, "00", 150, 195, 28)
+        self.minute_label = label(self.menu, "00", 410, 195, 28)
+
+        label(self.menu, ":", 290, 195, 28)
+
+        button(self.menu, "-", 75, 255, 190,
+               lambda event: self.change_time(-1, 0))
+
+        button(self.menu, "-", 335, 255, 190,
+               lambda event: self.change_time(0, -1))
+
+        button(self.menu, "Now", 25, 350, 260,
+               lambda event: self.confirm_time(True), GRAY)
+
+        button(self.menu, "Confirm", 315, 350, 260,
+               lambda event: self.confirm_time(False))
+
+        self.update_time_display()
+
+    # Changes the selected hour or minute
+    def change_time(self, hour, minute):
+        self.edit_hour = (self.edit_hour + hour) % 24
+        self.edit_minute = (self.edit_minute + minute) % 60
+        self.update_time_display()
+
+    # Updates the time shown in the picker
+    def update_time_display(self):
+        self.hour_label.set_text("%02d" % self.edit_hour)
+        self.minute_label.set_text("%02d" % self.edit_minute)
+
+    # Saves the selected departure time
+    def confirm_time(self, now):
+        self.use_now = now
+        self.hour = self.edit_hour
+        self.minute = self.edit_minute
+        self.update_labels()
+        self.close_menu()
+
+    # Returns the selected departure time as text
+    def selected_time(self):
+        return "Now" if self.use_now else "%02d:%02d" % (
+            self.hour, self.minute
+        )
+
+    # Updates the selected settings shown on screen
+    def update_labels(self):
+        for item, text in (
+            (self.from_label, STATIONS[self.from_index][0]),
+            (self.to_label, DESTINATIONS[self.to_index][0]),
+            (self.transport_label, TRANSPORTS[self.transport_index]),
+            (self.time_label, self.selected_time())
+        ):
+            item.set_text(text)
+            item.center()
+
+    # Saves the selected route and requests new data
+    def save(self, event=None):
+        origin = STATIONS[self.from_index]
+        destination = DESTINATIONS[self.to_index]
+
+        if origin[1] == destination[1]:
             self.settings_status.set_text("Choose different stations")
             return
 
-        selected = {
-            "from": start,
-            "to": end,
-            "mode": self.mode_dd.get_selected(),
-            "now": self.time_dd.get_selected() == 0,
-            "hour": self.hour_dd.get_selected(),
-            "minute": self.minute_dd.get_selected()
-        }
+        self.saved_route = (
+            origin,
+            destination,
+            TRANSPORTS[self.transport_index],
+            self.selected_time()
+        )
 
-        try:
-            with open(SETTINGS_FILE, "w") as f:
-                json.dump(selected, f)
-            self.saved = selected
-            self.settings_status.set_text("Settings saved")
-            self.refresh(None)
-        except OSError:
-            self.settings_status.set_text("Save failed")
+        self.saved_date = None
+        self.route_title.set_text(origin[0])
 
-    def reset(self, event):
-        self.from_dd.set_selected(0)
-        self.to_dd.set_selected(1)
-        self.mode_dd.set_selected(0)
-        self.time_dd.set_selected(0)
-        self.hour_dd.set_selected(15)
-        self.minute_dd.set_selected(30)
-        self.time_changed(None)
-        self.settings_status.set_text("Default settings restored")
+        self.route_info.set_text(
+            "To: " + destination[0] +
+            " | " + self.saved_route[2] +
+            " | " + self.saved_route[3]
+        )
 
-    def start(self, timer):
-        timer.delete()
-        self.connect_wifi()
+        self.settings_status.set_text("Settings saved")
+        self.clear_rows()
+        self.request_update()
 
-    def connect_wifi(self):
-        self.last_attempt = time.ticks_ms()
-        try:
-            self.wlan.active(True)
-            if not self.wlan.isconnected():
-                self.wlan.connect(WIFI_SSID, WIFI_PASSWORD)
-        except OSError as error:
-            log("WiFi error: %r" % error)
+    # Restores the default settings
+    def reset(self, event=None):
+        self.from_index = 0
+        self.to_index = 0
+        self.transport_index = 0
+        self.hour = 12
+        self.minute = 0
+        self.use_now = True
+        self.update_labels()
+        self.settings_status.set_text("Defaults restored - press Save")
 
-    def check_wifi(self, timer):
-        connected = self.wlan.isconnected()
-
-        if connected != self.connected:
-            self.connected = connected
-            value = "WiFi: ON" if connected else "WiFi: OFF"
-            color = GREEN if connected else RED
-
-            for item in (self.wifi_departures, self.wifi_settings):
-                item.set_text(value)
-                item.set_style_text_color(lv.color_hex(color), 0)
-
-            if connected:
-                self.refresh(None)
-
-        if not connected and time.ticks_diff(time.ticks_ms(), self.last_attempt) > 20000:
-            self.connect_wifi()
-
-    def refresh(self, event):
-        if self.loading:
+    # Requests a departure update
+    def request_update(self, event=None):
+        if self.saved_route is None:
+            self.status.set_text("Select a station in Settings")
             return
-        self.loading = True
-        try:
-            self.fetch_departures()
-        finally:
-            self.loading = False
 
-    def fetch_json(self, url):
-        response = None
-        try:
-            response = requests.get(url, timeout=2)
-            if response.status_code != 200:
-                raise ValueError("HTTP %s" % response.status_code)
-            return response.json()
-        finally:
-            if response is not None:
-                response.close()
+        self.update_requested = True
+        self.status.set_text("Updating...")
 
-    def fetch_departures(self):
-        settings = self.saved
-        start_name, stop_id = STATIONS[settings["from"]]
-        self.route_title.set_text(start_name)
-        self.route_info.set_text("All departures | %s" % MODES[settings["mode"]])
+    # Clears the departure result rows
+    def clear_rows(self):
+        for row in self.rows:
+            for field in row:
+                field.set_text("-")
+                field.set_style_text_color(lv.color_hex(NAVY), 0)
+
+    # Works out the date and time for an API request
+    def search_datetime(self):
+        selected = self.saved_route[3]
+
+        if selected == "Now":
+            return "", ""
+
+        if not self.clock_synced and not self.sync_clock():
+            raise ValueError("Clock synchronization failed")
+
+        if self.saved_date is None:
+            t = swedish_time()
+            current = "%02d:%02d" % (t[3], t[4])
+
+            if selected < current:
+                t = time.gmtime(time.mktime(t) + 86400)
+
+            self.saved_date = "%04d-%02d-%02d" % (
+                t[0], t[1], t[2]
+            )
+
+        return self.saved_date, selected
+
+    # Fetches realtime departures for one station
+    def fetch_realtime(self, station_id, date="", departure=""):
+        url = REALTIME_URL + station_id
+
+        if date and departure:
+            url += "/" + date + "T" + departure[:5]
+
+        url += "?key=" + TRAFIKLAB_API_KEY
+
+        return get_json(url).get("departures", [])
+
+    # Fetches possible journeys between two stations
+    def fetch_trips(self):
+        origin, destination, transport, _ = self.saved_route
+        date, departure = self.search_datetime()
+
+        url = (
+            RESROBOT_URL +
+            "?format=json" +
+            "&originId=" + origin[1] +
+            "&destId=" + destination[1] +
+            "&products=" + str(PRODUCTS[transport]) +
+            "&numF=5&numB=0&passlist=0&lang=en" +
+            "&accessId=" + RESROBOT_API_KEY
+        )
+
+        if date:
+            url += "&date=" + date + "&time=" + departure
+
+        data = get_json(url)
+        error = data.get("errorCode")
+
+        if error == "SVC_NO_RESULT":
+            return []
+
+        if error:
+            raise ValueError(str(error))
+
+        return data.get("Trip", [])
+
+    # Loads departures when no destination is selected
+    def load_all_departures(self):
+        origin, _, transport, _ = self.saved_route
+        date, departure = self.search_datetime()
+        departures = self.fetch_realtime(origin[1], date, departure)
+        results = []
+
+        for item in departures:
+            route = item.get("route") or {}
+
+            mode = str(route.get("transport_mode") or "Other").lower()
+            mode = mode[0].upper() + mode[1:]
+
+            if transport != "All" and mode != transport:
+                continue
+
+            scheduled = str(item.get("scheduled") or "")[11:16]
+
+            departure_time, status, color = realtime_status(
+                scheduled, item
+            )
+
+            line = str(
+                route.get("designation") or route.get("name") or "-"
+            )
+
+            destination = route.get("direction") or "-"
+
+            timestamp = (
+                item.get("scheduled") if is_true(item.get("canceled"))
+                else item.get("realtime") or item.get("scheduled")
+            ) or ""
+
+            results.append((
+                timestamp, mode, line, destination,
+                departure_time, status, color
+            ))
+
+        results.sort(key=lambda item: item[0])
+        return [item[1:] for item in results[:5]]
+
+    # Matches a planned trip with realtime departure data
+    def match_realtime(self, trip, departures):
+        if not trip["date"] or not trip["scheduled"] or not trip["direction"]:
+            return None
+
+        scheduled = trip["date"] + "T" + trip["scheduled"]
+        matches = []
+
+        for item in departures:
+            route = item.get("route") or {}
+
+            line = str(
+                route.get("designation") or route.get("name") or ""
+            )
+
+            direction = route.get("direction") or ""
+            mode = normalize(route.get("transport_mode"))
+
+            if line != trip["line"]:
+                continue
+
+            if str(item.get("scheduled") or "")[:16] != scheduled:
+                continue
+
+            if normalize(direction) != normalize(trip["direction"]):
+                continue
+
+            if mode and mode != normalize(trip["mode"]):
+                continue
+
+            matches.append(item)
+
+        return matches[0] if len(matches) == 1 else None
+
+    # Loads planned journeys when both stations are selected
+    def load_journeys(self):
+        trips = self.fetch_trips()
+        results = []
+        cache = {}
+
+        for trip in trips:
+            if len(results) >= 5:
+                break
+
+            legs = trip.get("LegList", {}).get("Leg", [])
+            vehicles = [leg for leg in legs if leg.get("Product")]
+
+            if not vehicles:
+                continue
+
+            leg = vehicles[0]
+            products = leg["Product"]
+            product = products[0] if isinstance(products, list) else products
+            origin = leg.get("Origin", {})
+
+            mode = MODES.get(int(product.get("cls") or 0), "Other")
+
+            line = str(
+                product.get("line") or
+                product.get("displayNumber") or
+                product.get("num") or "-"
+            )
+
+            info = {
+                "mode": mode,
+                "line": line,
+                "direction": leg.get("direction", ""),
+                "date": origin.get("date", ""),
+                "scheduled": origin.get("time", "")[:5]
+            }
+
+            station_id = str(origin.get("extId") or "")
+            matched = None
+
+            # Fetch realtime data for the first vehicle leg
+            if station_id and info["date"] and info["scheduled"]:
+                key = (station_id, info["date"], info["scheduled"])
+
+                if key not in cache:
+                    try:
+                        cache[key] = self.fetch_realtime(
+                            station_id, info["date"], info["scheduled"]
+                        )
+                    except Exception:
+                        cache[key] = []
+
+                matched = self.match_realtime(info, cache[key])
+
+            departure, status, color = realtime_status(
+                info["scheduled"], matched
+            )
+
+            destination = self.saved_route[1][0]
+
+            if len(vehicles) > 1:
+                destination += " (%d chg)" % (len(vehicles) - 1)
+
+            results.append((
+                mode, line, destination, departure, status, color
+            ))
+
+        return results
+
+    # Shows the results in the departure table
+    def render_results(self, results):
+        self.clear_rows()
+
+        for i, result in enumerate(results[:5]):
+            for field, value in zip(self.rows[i], result[:5]):
+                field.set_text(str(value))
+
+            self.rows[i][4].set_style_text_color(
+                lv.color_hex(result[5]), 0
+            )
+
+        self.status.set_text("" if results else "No departures found")
+
+    # Fetches and displays new departure information
+    def update_departures(self):
+        self.update_requested = False
+        self.last_update = time.ticks_ms()
 
         if not self.wlan.isconnected():
-            self.status.set_text("WiFi disconnected - showing previous data")
-            self.data_status.set_text("Data: Offline")
+            self.clear_rows()
+            self.status.set_text("No WiFi connection")
+            self.connect_wifi()
             return
 
-        self.status.set_text("Updating...")
-        self.data_status.set_text("Data: Loading")
+        gc.collect()
 
         try:
-            base = API + stop_id
-            current = self.fetch_json(base + "?key=" + TRAFIKLAB_API_KEY)
-            query = current.get("query") or {}
-
-            if settings["now"]:
-                data = current
-                cutoff = str(query.get("queryTime") or current.get("timestamp") or "")[:16]
+            if self.saved_route[1][1] is None:
+                results = self.load_all_departures()
             else:
-                date = str(query.get("queryTime") or current.get("timestamp") or "")[:10]
-                if len(date) != 10:
-                    raise ValueError("Missing date")
-                cutoff = "%sT%02d:%02d" % (date, settings["hour"], settings["minute"])
-                data = self.fetch_json(base + "/" + cutoff + "?key=" + TRAFIKLAB_API_KEY)
+                results = self.load_journeys()
 
-            wanted_mode = MODES[settings["mode"]].upper()
-            matches = []
-
-            for item in data.get("departures") or []:
-                route = item.get("route") or {}
-                mode = str(route.get("transport_mode") or item.get("transport_mode") or "").upper()
-                if mode not in ("BUS", "TRAIN", "Boat"):
-                    continue
-                if wanted_mode != "ALL" and mode != wanted_mode:
-                    continue
-
-                when = str(item.get("realtime") or item.get("scheduled") or "")
-                if len(when) < 16 or (cutoff and when[:16] < cutoff):
-                    continue
-                matches.append((when, item, mode))
-
-            matches.sort(key=lambda entry: entry[0])
-
-            values = []
-            for when, item, mode in matches[:5]:
-                route = item.get("route") or {}
-                scheduled = str(item.get("scheduled") or "")
-                realtime = str(item.get("realtime") or "")
-                status = "Canceled" if item.get("canceled") else "Scheduled"
-
-                if not item.get("canceled") and len(scheduled) >= 16 and len(realtime) >= 16:
-                    try:
-                        sh = int(scheduled[11:13]) * 60 + int(scheduled[14:16])
-                        rh = int(realtime[11:13]) * 60 + int(realtime[14:16])
-                        delay = rh - sh
-                        if delay < -720:
-                            delay += 1440
-                        elif delay > 720:
-                            delay -= 1440
-                        status = "+%d min" % delay if delay > 0 else "On time"
-                    except ValueError:
-                        status = "Updated"
-
-                values.append((
-                    mode,
-                    str(route.get("designation") or "-"),
-                    str(route.get("direction") or "-")[:22],
-                    when[11:16],
-                    status
-                ))
-
-            for index, row in enumerate(self.rows):
-                record = values[index] if index < len(values) else ("-", "-", "-", "-", "-")
-                for cell, value in zip(row, record):
-                    for old, new in (("å", "a"), ("ä", "a"), ("ö", "o"), ("Å", "A"), ("Ä", "A"), ("Ö", "O")):
-                        value = value.replace(old, new)
-                    cell.set_text(value)
-
-            self.status.set_text("%d departures shown" % len(values) if values else "No departures found")
-            self.data_status.set_text("Data: Updated")
+            self.render_results(results)
 
         except Exception as error:
-            log("API error: %r" % error)
-            self.status.set_text("Update failed - showing previous data")
-            self.data_status.set_text("Data: Error")
+            self.clear_rows()
+            self.status.set_text("API error: " + str(error))
+            print("API error:", error)
+
+        finally:
+            self.last_update = time.ticks_ms()
+            gc.collect()
+
+    # Main loop that keeps the app running
+    def run(self):
+        while True:
+            self.update_wifi_status()
+
+            if self.saved_route:
+                elapsed = time.ticks_diff(
+                    time.ticks_ms(), self.last_update
+                )
+
+                if self.update_requested or elapsed >= UPDATE_INTERVAL:
+                    self.update_departures()
+
+            time.sleep_ms(100)
 
 
-try:
-    app = Application()
-except Exception as error:
-    log("FATAL: %r" % error)
-    sys.print_exception(error)
-    raise
+app = Application()
+app.run()
